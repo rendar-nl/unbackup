@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-version="2026.08.09"
+version="2026.11.29"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 release_timestamp="${version:0:4}${version:5:2}${version:8:2}0000"
 mkdir -p "${root}/dist"

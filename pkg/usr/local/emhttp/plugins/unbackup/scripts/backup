@@ -39,6 +39,8 @@ docker_source_rel=""
 docker_archive_path=""
 docker_transform=""
 docker_capture_method=""
+docker_btrfs_snapshots=()
+docker_btrfs_manifest=""
 failure_line=""
 record_status="no"
 tar_excludes=()
@@ -338,10 +340,80 @@ escape_transform_replacement() {
   sed 's/[\\&#]/\\&/g' <<<"$1"
 }
 
+capture_btrfs_docker() {
+  local source="$1" mountpoint="$2" child relative target flag path i identity
+  # Nested mounts are not part of this filesystem's snapshot graph.
+  findmnt -J -R -T "${source}" -o TARGET | php -r '
+    $tree=json_decode(stream_get_contents(STDIN),true,512,JSON_THROW_ON_ERROR);
+    $walk=function($nodes)use(&$walk,$argv){foreach($nodes as $node){
+      if(str_starts_with($node["target"],$argv[1]."/"))exit(1);
+      $walk($node["children"]??[]);
+    }}; $walk($tree["filesystems"]??[]);
+  ' "${source}" || { echo "Docker source has unsupported nested mounts or mount metadata." >&2; return 1; }
+  docker_snapshot_base="${mountpoint}/.unbackup-docker-snapshots"
+  [[ "${source}" != "${docker_snapshot_base}" && "${source}" != "${docker_snapshot_base}/"* ]] || {
+    echo "Docker source overlaps the reserved snapshot management tree." >&2; return 1;
+  }
+  [[ ! -L "${docker_snapshot_base}" && "$(realpath -m -- "${docker_snapshot_base}")" == "${docker_snapshot_base}" ]] || return 1
+  if [[ ! -e "${docker_snapshot_base}" ]]; then
+    btrfs subvolume create "${docker_snapshot_base}" >/dev/null
+  else
+    btrfs subvolume show "${docker_snapshot_base}" >/dev/null || return 1
+  fi
+  docker_capture_root="$(mktemp -d "${docker_snapshot_base}/${hostname}-${timestamp}.XXXXXX")"
+  docker_snapshot_type="btrfs-recursive"
+  docker_snapshot_path="${docker_capture_root}/root"
+  find "${source}" -type d -inum 256 -print0 | sort -z > "${docker_capture_root}/subvolumes.nul"
+  while IFS= read -r -d '' child; do
+    identity="$(btrfs inspect-internal rootid "${child}")"
+    [[ "${identity}" =~ ^[0-9]+$ ]] || return 1
+    printf '%s\0%s\0' "${child}" "${identity}"
+  done < "${docker_capture_root}/subvolumes.nul" > "${docker_capture_root}/identities.nul"
+  : > "${docker_capture_root}/manifest.nul"
+  docker_btrfs_snapshots+=("${docker_snapshot_path}")
+  btrfs subvolume snapshot "${mountpoint}" "${docker_snapshot_path}" >/dev/null
+  while IFS= read -r -d '' child; do
+    relative="${child#${mountpoint}/}"
+    [[ "${relative}" != "${child}" && -n "${relative}" ]] || return 1
+    target="${docker_snapshot_path}/${relative}"
+    # Only replace an empty snapshot placeholder, never a symlink or captured data.
+    [[ ! -L "${target}" && "$(realpath -m -- "${target}")" == "${target}" && "$(stat -c %i -- "${target}")" == 2 ]] || return 1
+    flag="$(btrfs property get -ts "${child}" ro)"
+    [[ "${flag}" == ro=true || "${flag}" == ro=false ]] || return 1
+    rmdir -- "${target}"
+    docker_btrfs_snapshots+=("${target}")
+    btrfs subvolume snapshot "${child}" "${target}" >/dev/null
+    if [[ "${child}" == "${source}" ]]; then path=.; else path="${child#${source}/}"; fi
+    printf '%s\0%s\0' "${path}" "${flag#ro=}" >> "${docker_capture_root}/manifest.nul"
+  done < "${docker_capture_root}/subvolumes.nul"
+  find "${source}" -type d -inum 256 -print0 | sort -z > "${docker_capture_root}/subvolumes.after.nul"
+  cmp -s "${docker_capture_root}/subvolumes.nul" "${docker_capture_root}/subvolumes.after.nul" || {
+    echo "Docker subvolume topology changed during capture; no archive will be published." >&2; return 1;
+  }
+  while IFS= read -r -d '' child; do
+    identity="$(btrfs inspect-internal rootid "${child}")"
+    [[ "${identity}" =~ ^[0-9]+$ ]] || return 1
+    printf '%s\0%s\0' "${child}" "${identity}"
+  done < "${docker_capture_root}/subvolumes.after.nul" > "${docker_capture_root}/identities.after.nul"
+  cmp -s "${docker_capture_root}/identities.nul" "${docker_capture_root}/identities.after.nul" || {
+    echo "Docker subvolume identity changed during capture; no archive will be published." >&2; return 1;
+  }
+  for ((i=${#docker_btrfs_snapshots[@]}-1; i>=0; i--)); do
+    btrfs property set -ts "${docker_btrfs_snapshots[i]}" ro true
+  done
+  docker_btrfs_manifest="${docker_capture_root}/docker-btrfs-subvolumes.json"
+  php -r '
+    $raw=file_get_contents($argv[1]);$parts=explode("\0",$raw);array_pop($parts);$rows=[];
+    for($i=0;$i<count($parts);$i+=2)$rows[]=["path"=>$parts[$i],"readonly"=>$parts[$i+1]==="true"];
+    echo json_encode(["schema"=>1,"archive_path"=>$argv[2],"subvolumes"=>$rows],JSON_THROW_ON_ERROR);
+  ' "${docker_capture_root}/manifest.nul" "${docker_archive_path}" > "${docker_btrfs_manifest}"
+  docker_capture_method="btrfs-recursive-snapshots"
+}
+
 capture_docker_source() {
-  local source logical fstype mountpoint dataset escaped_source escaped_archive capture_target
+  local source logical fstype mountpoint dataset escaped_source escaped_archive capture_target nested_subvolumes
   [[ "${INCLUDE_DOCKER_SOURCE}" == "yes" ]] || return 0
-  source="$(resolve_docker_source)"
+  source="$(realpath -e -- "$(resolve_docker_source)")"
   logical="${DOCKER_SOURCE#/}"
   docker_archive_path="${logical}"
   fstype="$(findmnt -n -o FSTYPE -T "${source}")"
@@ -372,22 +444,7 @@ capture_docker_source() {
     docker_capture_method="reflink"
   else case "${fstype}" in
     btrfs)
-      if [[ -n "${snapshot_path}" && "${snapshot_mountpoint}" == "${mountpoint}" ]]; then
-        docker_snapshot_path="${snapshot_path}"
-        docker_snapshot_type="btrfs-reused"
-      else
-        docker_snapshot_base="${mountpoint}/.unbackup-docker-snapshots"
-        mkdir -p "${docker_snapshot_base}"
-        if ! btrfs subvolume show "${docker_snapshot_base}" >/dev/null 2>&1; then
-          rmdir "${docker_snapshot_base}" 2>/dev/null || true
-          btrfs subvolume create "${docker_snapshot_base}" >/dev/null
-        fi
-        docker_snapshot_path="${docker_snapshot_base}/${hostname}-${timestamp}"
-        echo "Creating live Btrfs snapshot for Docker storage"
-        btrfs subvolume snapshot -r "${mountpoint}" "${docker_snapshot_path}" >/dev/null
-        docker_snapshot_type="btrfs"
-      fi
-      docker_capture_method="btrfs-snapshot"
+      capture_btrfs_docker "${source}" "${mountpoint}"
       ;;
     zfs)
       dataset="$(findmnt -n -o SOURCE -T "${source}")"
@@ -408,6 +465,20 @@ capture_docker_source() {
 
 cleanup_docker_snapshot() {
   case "${docker_snapshot_type}" in
+    btrfs-recursive)
+      local i path
+      for path in "${docker_btrfs_snapshots[@]}"; do
+        [[ "${path}" == "${docker_capture_root}/root" || "${path}" == "${docker_capture_root}/root/"* ]] || continue
+        btrfs property set -ts "${path}" ro false >/dev/null 2>&1 || true
+      done
+      for ((i=${#docker_btrfs_snapshots[@]}-1; i>=0; i--)); do
+        [[ -d "${docker_btrfs_snapshots[i]}" ]] || continue
+        btrfs subvolume delete "${docker_btrfs_snapshots[i]}" >/dev/null 2>&1 || echo "Warning: owned snapshot cleanup failed: ${docker_btrfs_snapshots[i]}" >&2
+      done
+      rm -f -- "${docker_capture_root}/subvolumes.nul" "${docker_capture_root}/subvolumes.after.nul" "${docker_capture_root}/identities.nul" "${docker_capture_root}/identities.after.nul" "${docker_capture_root}/manifest.nul" "${docker_btrfs_manifest}"
+      rmdir -- "${docker_capture_root}" 2>/dev/null || true
+      docker_btrfs_snapshots=()
+      ;;
     btrfs)
       [[ -n "${docker_snapshot_path}" && -d "${docker_snapshot_path}" ]] && btrfs subvolume delete "${docker_snapshot_path}" >/dev/null 2>&1 || true
       [[ -n "${docker_snapshot_base}" ]] && rmdir "${docker_snapshot_base}" 2>/dev/null || true
@@ -544,6 +615,10 @@ main() {
   [[ "${INCLUDE_BOOT}" == "yes" ]] && tar_args+=(-C "/" "${BOOT_SOURCE#/}")
   [[ "${INCLUDE_DOCKER_SOURCE}" == "yes" ]] && tar_args+=(--transform="${docker_transform}" -C "${docker_snapshot_path}" "${docker_source_rel}")
   tar_args+=(-C "${work_dir}" manifest.txt)
+  if [[ -n "${docker_btrfs_manifest}" ]]; then
+    cat "${docker_btrfs_manifest}" > "${work_dir}/docker-btrfs-subvolumes.json"
+    tar_args+=(-C "${work_dir}" docker-btrfs-subvolumes.json)
+  fi
 
   tar "${tar_args[@]}" | zstd "-${ZSTD_LEVEL}" -T0 -o "${archive_partial}"
   cleanup_docker_snapshot
