@@ -192,7 +192,7 @@ printf '%s\n' \
   '#!/usr/bin/env bash' \
   "directory='${docker_directory}'" \
   "mountpoint='${tmp}'" \
-  'if [[ "$1" == -J ]]; then printf "{\"filesystems\":[{\"target\":\"%s\"}]}" "$mountpoint"; exit; fi' \
+  'if [[ "$1" == -J ]]; then printf "{\"filesystems\":[{\"target\":\"%s\",\"fsroot\":\"/\",\"maj:min\":\"0:1\"}]}" "$mountpoint"; exit; fi' \
   'field=""' \
   'while (($#)); do' \
   '  if [[ "$1" == "-o" ]]; then field="$2"; shift 2; else source="$1"; shift; fi' \

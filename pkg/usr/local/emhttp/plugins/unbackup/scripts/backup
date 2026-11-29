@@ -342,14 +342,20 @@ escape_transform_replacement() {
 
 capture_btrfs_docker() {
   local source="$1" mountpoint="$2" child relative target flag path i identity
-  # Nested mounts are not part of this filesystem's snapshot graph.
-  findmnt -J -R -T "${source}" -o TARGET | php -r '
+  # A same-device bind of the original path exposes the same data as the snapshot.
+  findmnt -J -R -T "${source}" -o TARGET,FSROOT,MAJ:MIN | php -r '
     $tree=json_decode(stream_get_contents(STDIN),true,512,JSON_THROW_ON_ERROR);
-    $walk=function($nodes)use(&$walk,$argv){foreach($nodes as $node){
-      if(str_starts_with($node["target"],$argv[1]."/"))exit(1);
+    $root=$tree["filesystems"][0]??[];
+    if(($root["target"]??null)!==$argv[2] || !isset($root["fsroot"],$root["maj:min"]))exit(1);
+    $walk=function($nodes)use(&$walk,$argv,$root){foreach($nodes as $node){
+      $target=$node["target"];
+      if(str_starts_with($target,$argv[1]."/")){
+        $expected=rtrim($root["fsroot"],"/").substr($target,strlen($root["target"]));
+        if(($node["fsroot"]??null)!==$expected || ($node["maj:min"]??null)!==$root["maj:min"])exit(1);
+      }
       $walk($node["children"]??[]);
-    }}; $walk($tree["filesystems"]??[]);
-  ' "${source}" || { echo "Docker source has unsupported nested mounts or mount metadata." >&2; return 1; }
+    }}; $walk($tree["filesystems"]);
+  ' "${source}" "${mountpoint}" || { echo "Docker source has unsupported nested mounts or mount metadata." >&2; return 1; }
   docker_snapshot_base="${mountpoint}/.unbackup-docker-snapshots"
   [[ "${source}" != "${docker_snapshot_base}" && "${source}" != "${docker_snapshot_base}/"* ]] || {
     echo "Docker source overlaps the reserved snapshot management tree." >&2; return 1;

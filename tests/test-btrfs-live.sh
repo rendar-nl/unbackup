@@ -117,6 +117,11 @@ mv "${fs}/saved-original-subvolume" "${fs}/docker/layers/layer with spaces/neste
 printf 'PASS real same-path source replacement refused by subvolume identity fence\n'
 
 mkdir "${fs}/docker/mounted" "${tmp}/foreign"
+mount --bind "${fs}/docker/mounted" "${fs}/docker/mounted"
+bash "${tmp}/backup" --check > "${tmp}/self-bind.log" 2>&1 || { cat "${tmp}/self-bind.log"; exit 1; }
+umount "${fs}/docker/mounted"
+printf 'PASS same-device same-path bind mount is accepted\n'
+
 mount --bind "${tmp}/foreign" "${fs}/docker/mounted"
 if bash "${tmp}/backup" > "${tmp}/mount.log" 2>&1; then echo 'FAIL nested mount accepted'; exit 1; fi
 grep -q 'unsupported nested mounts' "${tmp}/mount.log"
