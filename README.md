@@ -7,7 +7,7 @@ UnBackup creates compressed Unraid backups while Docker remains running. It can 
 - Docker image-file storage through a live reflink or ZFS snapshot;
 - Docker directory storage through a Btrfs or ZFS snapshot.
 
-Unsupported storage layouts fail closed instead of falling back to a live file copy. Backups are filesystem-consistent snapshots; applications that need transaction-aware dumps should still create those dumps inside appdata before UnBackup runs.
+Unsupported storage layouts fail closed instead of falling back to a live file copy. Each subvolume snapshot has its own point in time; a recursive Docker capture is not globally atomic across subvolumes. Applications that need transaction-aware dumps or a coordinated checkpoint must arrange that separately before UnBackup runs. Docker is not stopped or paused by this change.
 
 ## Storage support
 
@@ -24,6 +24,8 @@ Unsupported storage layouts fail closed instead of falling back to a live file c
 bash tests/test-backup.sh
 bash tests/test-page.sh
 bash build.sh
+# Linux root only: isolated 256 MiB loopback filesystem, no production Docker/data.
+sudo bash tests/test-btrfs-live.sh
 ```
 
 The package and its SHA-256 checksum are written to `dist/`.
@@ -74,6 +76,55 @@ The installed backup command is:
 ```
 
 It accepts `--validate`, `--plan`, `--check`, and `--sync-cron`. Running it without an option starts a backup.
+
+## Nested Btrfs Docker storage
+
+Directory capture snapshots the filesystem into a unique private operation directory,
+then replaces only empty Btrfs snapshot placeholders with separately captured nested
+subvolumes, including a Docker source that is itself a subvolume. Paths with spaces
+and deeper nesting are supported. Symlinks are not followed. Existing captured data,
+symlink ancestors, management-path collisions and nested mounts are refused. A second
+topology and Btrfs identity scan rejects observed path or same-path identity changes during capture. This does
+not turn sequential snapshots into an application-wide transaction or prevent ordinary
+files from changing between individual snapshots.
+
+All owned snapshots become read-only before archiving. Cleanup unlocks and removes
+only snapshots recorded by this operation, deepest first; it never recursively deletes
+the source or another operation's snapshot tree. Failures do not publish a partial
+archive. The archive contains `docker-btrfs-subvolumes.json`, recording the Docker
+archive path, nested paths and their original read-only flags. Old incomplete archives
+without the missing layer data cannot be repaired by this change.
+An abrupt process kill or power loss can leave the private capture tree for an operator;
+later backups never sweep or adopt another operation's leftovers.
+
+### Explicit restore into a fresh Btrfs destination
+
+The helper creates subvolume identities before normal archive extraction, then restores
+their original read-only flags afterwards. It refuses an existing destination, duplicate
+or escaping manifest paths, symlinks and mismatched restore state. It never deletes a
+destination on failure; retain it and the adjacent private restore-state file for inspection.
+
+Use a trusted archive you created and verified. The helper does not extract or sanitize
+an untrusted tar archive. Restore into a separate Btrfs filesystem/directory first, not
+the active Docker directory. For a manifest whose `archive_path` is exactly
+`mnt/cache/system/docker`, the sequence is:
+
+```bash
+zstd -dc "$archive" | tar -xOf - docker-btrfs-subvolumes.json > manifest.json
+mkdir -p /mnt/restore-root/mnt/cache/system
+php /usr/local/emhttp/plugins/unbackup/scripts/restore-docker-btrfs.php \
+  --prepare manifest.json /mnt/restore-root/mnt/cache/system/docker
+zstd -dc "$archive" | tar --xattrs --acls --numeric-owner -xf - \
+  -C /mnt/restore-root -- mnt/cache/system/docker
+php /usr/local/emhttp/plugins/unbackup/scripts/restore-docker-btrfs.php \
+  --seal manifest.json /mnt/restore-root/mnt/cache/system/docker
+```
+
+Substitute the exact archive path from your manifest consistently. Verify restored data
+before any separate operator-controlled Docker recovery/cutover. The disposable test
+proves filesystem bytes, nested subvolume identity and original read-only flags; it
+does not prove that a running Docker engine can recover a cross-subvolume application
+checkpoint without quiescing its writes.
 
 ## Source
 

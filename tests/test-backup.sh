@@ -192,6 +192,7 @@ printf '%s\n' \
   '#!/usr/bin/env bash' \
   "directory='${docker_directory}'" \
   "mountpoint='${tmp}'" \
+  'if [[ "$1" == -J ]]; then printf "{\"filesystems\":[{\"target\":\"%s\"}]}" "$mountpoint"; exit; fi' \
   'field=""' \
   'while (($#)); do' \
   '  if [[ "$1" == "-o" ]]; then field="$2"; shift 2; else source="$1"; shift; fi' \
@@ -208,13 +209,19 @@ printf '%s\n' \
   "directory='${docker_directory}'" \
   "nested='${tmp}/nested-subvolumes'" \
   'case "$1 $2" in' \
-  '  "subvolume show") exit 1 ;;' \
+  '  "subvolume show") [[ -d "$3" ]] ;;' \
   '  "subvolume create") mkdir -p "$3" ;;' \
-  '  "subvolume list") if [[ -f "$nested" ]]; then cat "$nested"; fi ;;' \
+  '  "property get") printf "ro=false\\n" ;;' \
+  '  "property set") exit 0 ;;' \
+  '  "inspect-internal rootid") printf "256\\n" ;;' \
   '  "subvolume snapshot")' \
   '    destination="${@: -1}"' \
   '    mkdir -p "$destination"' \
-  '    /bin/cp -a "$directory" "$destination/$(basename "$directory")"' \
+  '    source="${@: -2:1}"' \
+  '    if [[ "$source" == "$(dirname "$directory")" ]]; then' \
+  '      /bin/cp -a "$directory" "$destination/$(basename "$directory")"' \
+  '      if [[ -f "$nested" ]]; then /bin/rm -rf "$destination/$(basename "$directory")/layers/abc"; mkdir -p "$destination/$(basename "$directory")/layers/abc"; fi' \
+  '    else [[ ! -f "$nested.fail" ]] || exit 92; /bin/cp -a "$source/." "$destination/"; fi' \
   '    printf "snapshot\\n" >> "$events"' \
   '    ;;' \
   '  "subvolume delete") /bin/rm -rf "$3" ;;' \
@@ -226,14 +233,14 @@ printf '%s\n' \
 chmod +x "${tmp}/bin/cp" "${tmp}/bin/lsattr" "${tmp}/bin/chattr" "${tmp}/bin/findmnt" "${tmp}/bin/btrfs" "${tmp}/bin/tar"
 
 assert_docker_capture() {
-  local label="$1" source="$2" expected_event="$3" expected_path="$4" events
+  local label="$1" source="$2" expected_event="$3" expected_path="$4" events output
   write_settings "$empty_root" templates no yes "$source"
   : > "${tmp}/capture-events"
   : > "${tmp}/attribute-events"
   : > "${tmp}/docker-events"
   rm -f "${tmp}/fail-copy"
-  if ! PATH="${tmp}/bin:${PATH}" bash "${script}" >/dev/null 2>&1; then
-    printf 'FAIL %s: consistent Docker capture failed\n' "$label" >&2
+  if ! output="$(PATH="${tmp}/bin:${PATH}" bash "${script}" 2>&1)"; then
+    printf 'FAIL %s: consistent Docker capture failed\n%s\n' "$label" "$output" >&2
     exit 1
   fi
   events="$(cat "${tmp}/capture-events")"
@@ -272,33 +279,26 @@ ln -s "$docker_image" "$docker_image_alias"
 assert_docker_capture resolved-image-file-capture "$docker_image_alias" reflink '\.unbackup-docker-captures'
 assert_docker_capture directory-docker-capture "$docker_directory" snapshot '\.unbackup-docker-snapshots'
 
-printf 'ID 257 gen 9 top level 5 path layers/abc\n' > "${tmp}/nested-subvolumes"
+printf nested > "${tmp}/nested-subvolumes"
+mkdir -p "${docker_directory}/layers/abc"
+printf nested-data > "${docker_directory}/layers/abc/data"
+printf '%s\n' '#!/usr/bin/env bash' \
+  "if [[ \" \$* \" == *' -inum 256 '* ]]; then [[ ! -f '${tmp}/nested-subvolumes' ]] || printf '%s\\0' '${docker_directory}/layers/abc'; else exec /usr/bin/find \"\$@\"; fi" > "${tmp}/bin/find"
+printf '%s\n' '#!/usr/bin/env bash' \
+  'if [[ "$*" == *"%i"* && "$*" == *"/layers/abc"* ]]; then printf "2\\n"; else exec /usr/bin/stat "$@"; fi' > "${tmp}/bin/stat"
+chmod +x "${tmp}/bin/find" "${tmp}/bin/stat"
+assert_docker_capture nested-docker-subvolume "$docker_directory" $'snapshot\nsnapshot' '\.unbackup-docker-snapshots'
+: > "${tmp}/nested-subvolumes.fail"
 write_settings "$empty_root" templates no yes "$docker_directory"
-: > "${tmp}/capture-events"
-: > "${tmp}/docker-events"
-rm -f "${tmp}/tar-args"
-if output="$(PATH="${tmp}/bin:${PATH}" bash "${script}" 2>&1)"; then
-  echo "FAIL nested-docker-subvolume: incomplete Docker capture was accepted" >&2
-  exit 1
-fi
-if [[ "$output" != *"nested Btrfs subvolumes"* ]]; then
-  printf 'FAIL nested-docker-subvolume: expected rejection message\n%s\n' "$output" >&2
-  exit 1
-fi
-if [[ -e "${tmp}/tar-args" ]]; then
-  echo "FAIL nested-docker-subvolume: archive was created from an incomplete snapshot" >&2
-  exit 1
-fi
-if ! grep -q '^LAST_EXIT_CODE=1$' "${tmp}/state/status.env"; then
-  echo "FAIL nested-docker-subvolume: failure status was not recorded" >&2
-  exit 1
+if PATH="${tmp}/bin:${PATH}" bash "${script}" >/dev/null 2>&1; then
+  echo 'FAIL recursive-snapshot-failure: injected nested snapshot failure accepted' >&2; exit 1
 fi
 if find "${tmp}/.unbackup-docker-snapshots" -mindepth 1 -print 2>/dev/null | grep -q .; then
-  echo "FAIL nested-docker-subvolume: Docker snapshot was not cleaned up" >&2
-  exit 1
+  echo 'FAIL recursive-snapshot-failure: owned capture remains' >&2; exit 1
 fi
-rm -f "${tmp}/nested-subvolumes"
-printf 'PASS nested-docker-subvolume\n'
+[[ -f "${docker_directory}/layers/abc/data" ]] || { echo 'FAIL source removed' >&2; exit 1; }
+rm -f "${tmp}/nested-subvolumes" "${tmp}/nested-subvolumes.fail"
+printf 'PASS recursive-snapshot-failure-cleanup\n'
 
 write_settings "$empty_root" templates no yes "$docker_image"
 : > "${tmp}/capture-events"
