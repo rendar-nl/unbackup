@@ -2,20 +2,23 @@
 <!DOCTYPE PLUGIN [
   <!ENTITY name      "unbackup">
   <!ENTITY author    "UnBackup">
-  <!ENTITY version   "2026.11.29">
+  <!ENTITY version   "2026.11.29.1">
   <!ENTITY package   "unbackup-&version;-x86_64-1.txz">
   <!ENTITY plugdir   "/usr/local/emhttp/plugins/&name;">
   <!ENTITY bootdir   "/boot/config/plugins/&name;">
   <!ENTITY source    "&bootdir;/&package;">
   <!ENTITY pluginURL "https://raw.githubusercontent.com/rendar-nl/unbackup/main/unbackup.plg">
   <!ENTITY packageURL "https://github.com/rendar-nl/unbackup/releases/download/&version;/&package;">
-  <!ENTITY packageSHA256 "3ddf0d6fcec3ea4682ff9d3a95bb3f930e3b12292342491c1412a08f5e4ac7f7">
+  <!ENTITY packageSHA256 "6768ec7c2495bd148f4fe460d9fcec440a705ad9fc1136b77440419c4c60d286">
   <!ENTITY launch    "Utilities/UnBackup">
 ]>
 
 <PLUGIN name="&name;" author="&author;" version="&version;" pluginURL="&pluginURL;" launch="&launch;" icon="archive">
   <CHANGES>
     <![CDATA[
+### 2026.11.29.1
+- Support the same-path Btrfs bind mount used by Unraid Docker directory storage. Continue to reject mounts that expose data outside the snapshot.
+
 ### 2026.11.29
 - Preserve nested Btrfs Docker layers in directory backups and recreate their subvolumes and read-only flags on restore. Fixes #1.
 - Docker stays online during backup. Sequential snapshots can capture writes at different times across subvolumes.
