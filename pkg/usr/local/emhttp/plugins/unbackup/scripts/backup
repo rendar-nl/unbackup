@@ -537,6 +537,23 @@ print_plan() {
   ((${#tar_excludes[@]})) && printf '%s\n' "${tar_excludes[@]}" || echo "(none)"
 }
 
+write_archive() {
+  local -a common=(--xattrs --acls --numeric-owner --totals "${tar_excludes[@]}" -cf -)
+  if [[ "${docker_snapshot_type}" != btrfs-recursive ]]; then
+    tar "${common[@]}" "$@"
+    return
+  fi
+
+  # The Docker tree is a separate Btrfs snapshot. GNU tar 1.35 tracks even
+  # single-link files with multiple operands. Keep this tree as one operand.
+  # One-block records leave exactly two 512-byte end blocks in the prefix.
+  # Drop only those blocks, so stock readers see a single continuous archive.
+  echo "Archive input: appdata, boot and manifests (includes 1024 trailer bytes removed below)" >&2
+  tar "${common[@]}" --blocking-factor=1 "$@" | head -c -1024 || return 1
+  echo "Archive input: Docker Btrfs snapshot" >&2
+  tar "${common[@]}" --transform="${docker_transform}" -C "${docker_snapshot_path}" -- "${docker_source_rel}"
+}
+
 main() {
   local mode="${1:-run}" rel
   case "${mode}" in
@@ -611,7 +628,7 @@ main() {
 
   echo "Creating archive ${archive}"
   rm -f "${archive_partial}"
-  tar_args=(--xattrs --acls --numeric-owner "${tar_excludes[@]}" -cf -)
+  local -a tar_args=()
   if [[ -n "${snapshot_path}" ]]; then
     for path in "${appdata_paths[@]}"; do
       rel="$(snapshot_rel "${path}")"
@@ -619,14 +636,14 @@ main() {
     done
   fi
   [[ "${INCLUDE_BOOT}" == "yes" ]] && tar_args+=(-C "/" "${BOOT_SOURCE#/}")
-  [[ "${INCLUDE_DOCKER_SOURCE}" == "yes" ]] && tar_args+=(--transform="${docker_transform}" -C "${docker_snapshot_path}" "${docker_source_rel}")
+  [[ "${INCLUDE_DOCKER_SOURCE}" == "yes" && "${docker_snapshot_type}" != btrfs-recursive ]] && tar_args+=(--transform="${docker_transform}" -C "${docker_snapshot_path}" "${docker_source_rel}")
   tar_args+=(-C "${work_dir}" manifest.txt)
   if [[ -n "${docker_btrfs_manifest}" ]]; then
     cat "${docker_btrfs_manifest}" > "${work_dir}/docker-btrfs-subvolumes.json"
     tar_args+=(-C "${work_dir}" docker-btrfs-subvolumes.json)
   fi
 
-  tar "${tar_args[@]}" | zstd "-${ZSTD_LEVEL}" -T0 -o "${archive_partial}"
+  write_archive "${tar_args[@]}" | zstd "-${ZSTD_LEVEL}" -T0 -o "${archive_partial}"
   cleanup_docker_snapshot
   echo "Verifying archive"
   zstd -dc "${archive_partial}" | tar -tf - >/dev/null
