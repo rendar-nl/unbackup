@@ -133,3 +133,17 @@ The canonical repository is <https://github.com/rendar-nl/unbackup>.
 ## License
 
 UnBackup is licensed under the [MIT License](LICENSE). Copyright (c) 2026 Rob Gökemeijer.
+
+### Archive memory and size diagnostics
+
+For recursive Btrfs Docker captures, UnBackup writes appdata, boot and manifests
+first, then the independent Docker snapshot as a single GNU tar operand.
+Both sections form one ordinary tar stream inside one zstd frame. Existing
+restore commands still work. GNU tar can skip tracking single-link files in
+the Docker section. Real hard links still consume memory, and the first section
+can still grow with appdata file count.
+
+The log reports GNU tar byte totals for each section. Subtract 1,024 bytes from
+the first total before adding the Docker total. These are uncompressed tar
+bytes including headers and padding. Shared Btrfs extents can appear in many
+layer paths, so the total can exceed physical space used on disk.
